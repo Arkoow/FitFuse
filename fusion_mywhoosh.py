@@ -670,8 +670,26 @@ def sorties_mywhoosh(config):
     return sorted(uniques, key=lambda x: x[0], reverse=True)
 
 
+def certificats_sans_accent():
+    """Sous Windows, libcurl ne sait pas ouvrir ses certificats si le chemin contient un accent
+    (C:\\Users\\Stéphane...). On lui en fournit une copie dans un dossier au nom simple."""
+    import certifi
+    source = Path(certifi.where())
+    if str(source).isascii() or os.environ.get("SSL_CERT_FILE") or os.environ.get("CURL_CA_BUNDLE"):
+        return
+    copie = Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "fusion_mywhoosh" / "cacert.pem"
+    try:
+        copie.parent.mkdir(parents=True, exist_ok=True)
+        if not copie.exists() or copie.read_bytes() != source.read_bytes():
+            copie.write_bytes(source.read_bytes())
+    except OSError as e:
+        raise Erreur(f"impossible de copier les certificats dans {copie.parent} ({e})")
+    os.environ["CURL_CA_BUNDLE"] = str(copie)
+
+
 def ouvrir_garmin(email=None, mdp=None):
     try:
+        certificats_sans_accent()  # avant l'import, qui fige le chemin des certificats
         from garminconnect import Garmin
     except ImportError:
         raise Erreur("module manquant : pip install garminconnect")
