@@ -10,8 +10,8 @@ puissance, la cadence, la vitesse, la distance, l'altitude, le tracé virtuel et
   python fusion_mywhoosh.py connexion            change de compte ou de source MyWhoosh
   python fusion_mywhoosh.py fusionner montre.fit mywhoosh.fit [-o sortie.fit]
 
-La sortie MyWhoosh (.gpx ou .fit) est cherchée à côté de ce script, puis dans le dossier de
-l'application MyWhoosh ou sur intervals.icu. Un GPX ne contient pas de laps : si le FIT de
+La sortie MyWhoosh (.gpx ou .fit) est cherchée à côté de ce script, dans le dossier de
+l'application MyWhoosh (demandé une fois s'il n'est pas trouvé) et sur intervals.icu. Un GPX ne contient pas de laps : si le FIT de
 la même sortie est présent aussi, c'est lui qui est utilisé.
 
 Le premier lancement demande les identifiants. Ensuite, à chaque lancement : récupération
@@ -564,19 +564,92 @@ def sauver(p, contenu):
     tmp.replace(p)
 
 
-def dossier_mywhoosh():
-    """Dossier où l'application MyWhoosh (Windows ou Mac) écrit son dernier fichier FIT."""
+def dossiers_mywhoosh():
+    """Dossiers dont le nom contient « whoosh », là où l'application a l'habitude d'écrire."""
+    maison = Path.home()
     if sys.platform == "darwin":
-        motifs = [(Path.home() / "Library/Containers",
-                   "com.whoosh.whooshgame/Data/Library/Application Support/Epic/MyWhoosh/Content/Data")]
+        parents = [maison / "Library/Containers", maison / "Library/Application Support",
+                   maison / "Library/Application Support/Epic", maison / "Documents", maison]
     else:
-        motifs = [(Path.home() / "AppData/Local/Packages",
-                   "MyWhooshTechnologyService.*/LocalCache/Local/MyWhoosh/Content/Data")]
-    for racine, motif in motifs:
+        local = Path(os.environ.get("LOCALAPPDATA", maison / "AppData/Local"))
+        parents = [local / "Packages", local, local.parent / "LocalLow", local.parent / "Roaming",
+                   maison / "Documents", maison / "Saved Games", maison]
+        if os.environ.get("OneDrive"):
+            parents += [Path(os.environ["OneDrive"]), Path(os.environ["OneDrive"]) / "Documents"]
+    r = []
+    for p in parents:
+        try:
+            r += [d for d in p.iterdir() if "whoosh" in d.name.lower() and d.is_dir()]
+        except OSError:
+            pass
+    return r
+
+
+def fichiers_activite(racine, profondeur=8):
+    """Fichiers .gpx et .fit sous racine, hors dossiers de ce programme."""
+    r = []
+    for chemin, sous, noms in os.walk(racine):
+        ici = Path(chemin)
+        if ici.resolve() in (DOSSIER.resolve(), PRIVE.resolve()):
+            sous[:] = []
+            continue
+        if len(ici.relative_to(racine).parts) >= profondeur:
+            sous[:] = []
+        r += [ici / n for n in noms if n.lower().endswith((".gpx", ".fit"))]
+    return r
+
+
+def recents(fichiers):
+    return [f for f in fichiers if time.time() - f.stat().st_mtime < JOURS * 86400]
+
+
+def choisir_dossier():
+    """Fenêtre de sélection du dossier MyWhoosh ; None si annulée ou impossible."""
+    try:
+        import tkinter
+        from tkinter import filedialog
+        fenetre = tkinter.Tk()
+    except Exception:
+        return None
+    fenetre.withdraw()
+    fenetre.attributes("-topmost", True)
+    choix = filedialog.askdirectory(parent=fenetre, mustexist=True,
+                                    title="Choisis le dossier où MyWhoosh enregistre ses fichiers GPX")
+    fenetre.destroy()
+    return Path(choix) if choix else None
+
+
+def fichiers_application(config):
+    """Fichiers récents de l'application MyWhoosh. Demande le dossier une seule fois si besoin."""
+    if config.get("dossier_mywhoosh"):
+        racine = Path(config["dossier_mywhoosh"])
         if racine.is_dir():
-            for p in racine.glob(motif):
-                return p
-    return None
+            return recents(fichiers_activite(racine, 3))
+        print(f"Le dossier MyWhoosh n'existe plus : {racine}")
+    trouves = recents([f for d in dossiers_mywhoosh() for f in fichiers_activite(d)])
+    if trouves:
+        print("Dossier MyWhoosh : " + ", ".join(sorted({str(f.parent) for f in trouves})))
+        return trouves
+    if config.get("intervals") or config.get("dossier_refuse"):
+        return []
+    print("Dossier MyWhoosh non trouvé : indique-le dans la fenêtre qui s'ouvre (une seule fois).")
+    racine = choisir_dossier()
+    if racine and racine.resolve() == DOSSIER.resolve():
+        racine = None
+    if not racine:
+        print("Aucun dossier choisi. Tu peux toujours déposer tes fichiers à côté du script.")
+        config["dossier_refuse"] = True
+        sauver(PRIVE / "config.json", config)
+        return []
+    fichiers = fichiers_activite(racine, 3)
+    if not fichiers:
+        print(f"Aucun fichier .gpx ou .fit dans {racine} : je te le redemanderai au prochain lancement.")
+        return []
+    config.pop("dossier_refuse", None)
+    config["dossier_mywhoosh"] = str(racine)
+    sauver(PRIVE / "config.json", config)
+    print(f"Dossier MyWhoosh mémorisé : {racine}")
+    return recents(fichiers)
 
 
 def intervals(chemin, cle):
@@ -619,11 +692,9 @@ def sorties_mywhoosh(config):
     for f in sorted(DOSSIER.iterdir()):
         if f.is_file() and any(x in f.name.lower() for x in (".gpx", ".fit", ".dms")):
             ajouter(f, manuel=True)
-    # 2. Dossier de l'application MyWhoosh, qui réécrit le même fichier à chaque sortie
-    source = Path(config["dossier_mywhoosh"]) if config.get("dossier_mywhoosh") else dossier_mywhoosh()
-    if source and source.is_dir():
-        for f in source.glob("MyNewActivity-*.fit"):
-            ajouter(f)
+    # 2. Dossier de l'application MyWhoosh
+    for f in fichiers_application(config):
+        ajouter(f)
     # 3. intervals.icu
     if config.get("intervals"):
         jour = lambda n: (datetime.now() + timedelta(days=n)).strftime("%Y-%m-%d")
@@ -834,7 +905,7 @@ def tout_faire(remplacer):
     a_traiter = [(t0, t1, f) for t0, t1, f in sorties
                  if t1 - t0 >= 60 and not any(abs(t0 - x) < 120 for x in etat["faites"])]
     if not sorties:
-        print(f"Aucune sortie MyWhoosh trouvée. Dépose le fichier .gpx ou .fit ici :\n  {DOSSIER}")
+        print(f"Aucune sortie MyWhoosh de moins de {JOURS} jours. Pour une plus ancienne, dépose son fichier ici :\n  {DOSSIER}")
     elif not a_traiter:
         print("Aucune nouvelle sortie MyWhoosh : tout a déjà été traité.")
     for t0, t1, f in a_traiter:
@@ -852,16 +923,16 @@ def connexion():
     print("Garmin Connect (le mot de passe n'est pas enregistré, seul un jeton l'est)")
     ouvrir_garmin(input("  E-mail : ").strip(), getpass.getpass("  Mot de passe : "))
     print("  Connecté.")
-    local = dossier_mywhoosh()
-    print(f"\nDossier de l'application MyWhoosh : {local or 'introuvable, sans importance'}")
-    print(f"Tu peux déposer tes fichiers MyWhoosh (.gpx ou .fit) dans {DOSSIER}")
-    print("Facultatif : une clé API intervals.icu évite de les déposer à la main.")
+    print("\nMyWhoosh sur cet ordinateur : appuie simplement sur Entrée.")
+    print("MyWhoosh sur tablette, téléphone ou Apple TV : colle ta clé API intervals.icu.")
     cle = getpass.getpass("  Clé API intervals.icu (Entrée pour s'en passer) : ").strip()
     if cle:
         intervals("/athlete/0/activities?oldest=2026-01-01&newest=2026-01-02", cle)
         config["intervals"] = cle
     else:
         config.pop("intervals", None)
+    config.pop("dossier_mywhoosh", None)  # sera recherché, ou redemandé, au prochain lancement
+    config.pop("dossier_refuse", None)
     sauver(PRIVE / "config.json", config)
     print(f"Connexion enregistrée. Les activités seront rangées dans {DOSSIER}\n")
 
